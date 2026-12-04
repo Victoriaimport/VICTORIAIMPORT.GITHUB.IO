@@ -3,7 +3,34 @@
 "appName": "GSMPRO ARGENTINA SERVICIO TECNICO",
 "webDir": "www",
 "bundledWebRuntime": false,
+"backgroundColor": "#090d16",
 "server": {
-"androidScheme": "https"
+"androidScheme": "https",
+"cleartext": false,
+"allowNavigation": [
+".firebaseapp.com",
+".googleapis.com",
+"wa.me",
+"api.whatsapp.com"
+]
+},
+"android": {
+"allowMixedContent": false,
+"captureInput": true,
+"webContentsDebuggingEnabled": false,
+"backgroundColor": "#090d16"
+},
+"plugins": {
+"StatusBar": {
+"style": "DARK",
+"backgroundColor": "#0f172a",
+"overlaysWebView": false
+},
+"SplashScreen": {
+"launchShowDuration": 1200,
+"launchAutoHide": true,
+"backgroundColor": "#090d16",
+"showSpinner": false
+}
 }
 }
