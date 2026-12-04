@@ -467,6 +467,39 @@
           </form>
         </div>
 
+        <!-- BASE DE DATOS EN LA NUBE DEL TALLER (FIREBASE FIRESTORE COMPARTIDA) -->
+        <div class="bg-slate-950/90 border border-blue-500/30 rounded-2xl p-4 space-y-3">
+          <div class="flex items-center justify-between gap-2">
+            <label class="text-xs font-bold uppercase tracking-wider text-blue-400">
+              <i class="fa-solid fa-cloud-arrow-up mr-1"></i> Base de Datos en la Nube del Taller
+            </label>
+            <span id="cloudDbStatusPill" class="px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+              NUBE POR DEFECTO
+            </span>
+          </div>
+          <p class="text-xs text-slate-300 leading-relaxed">
+            Todos los usuarios, contraseñas, clientes agendados y órdenes se guardan y sincronizan en una <strong>base de datos única en la nube</strong> para que todos tus dispositivos y técnicos compartan los mismos datos en tiempo real.
+          </p>
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            <div>
+              <label class="block text-[11px] font-bold text-slate-400 mb-1">Código de Taller (Base Compartida)</label>
+              <input id="workshopCloudTenantInput" type="text" placeholder="GSMPRO-ARGENTINA-TALLER" class="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 focus:border-blue-500 focus:outline-none text-xs font-bold text-white uppercase" />
+            </div>
+            <div>
+              <label class="block text-[11px] font-bold text-slate-400 mb-1">Firebase Config JSON (Opcional para APK propio)</label>
+              <input id="customFirebaseJsonInput" type="text" placeholder='{"apiKey":"...","projectId":"..."}' class="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 focus:border-blue-500 focus:outline-none text-xs text-slate-200" />
+            </div>
+          </div>
+          <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
+            <button type="button" onclick="syncAllToCloudNow()" class="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-cyan-300 text-xs font-bold border border-slate-700 cursor-pointer">
+              <i class="fa-solid fa-rotate mr-1"></i> Subir / Sincronizar Todo Ahora
+            </button>
+            <button type="button" onclick="saveCloudDatabaseSettings()" class="px-4 py-2 rounded-xl bg-blue-500 hover:bg-blue-400 text-slate-950 text-xs font-extrabold cursor-pointer">
+              Guardar Configuración Nube
+            </button>
+          </div>
+        </div>
+
         <!-- GESTIÓN DE USUARIOS (SOLO ADMIN / ROOT) -->
         <div id="adminUsersSection" class="bg-slate-950/90 border border-cyan-500/30 rounded-2xl p-4 space-y-4">
           <div class="flex items-center justify-between">
@@ -610,7 +643,7 @@
   <script type="module">
     import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
     import { getAuth, signInAnonymously, signInWithCustomToken } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
-    import { getFirestore, collection, doc, setDoc, updateDoc, onSnapshot } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+    import { getFirestore, collection, doc, setDoc, onSnapshot } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
 
     const ESTADOS_META = {
       INGRESADO:          { label: 'Ingresado',          emoji: '📥', badge: 'bg-sky-500/15 text-sky-300 border-sky-500/30' },
@@ -651,6 +684,18 @@
       '1-9': 5, '9-1': 5,
       '3-7': 5, '7-3': 5
     };
+
+    // Almacenamiento seguro en memoria para evitar restricciones de sandbox
+    window.__gsmproMemoryStore = window.__gsmproMemoryStore || {};
+    function memGet(key) {
+      return Object.prototype.hasOwnProperty.call(window.__gsmproMemoryStore, key)
+        ? window.__gsmproMemoryStore[key]
+        : null;
+    }
+    function memSet(key, val) {
+      window.__gsmproMemoryStore[key] = val;
+    }
+
     let clientesList = [];
     let ordenesList = [];
     let systemUsersList = [];
@@ -671,7 +716,9 @@
     let cloudEnabled = false;
     let db = null;
     let currentUser = null;
-    const appId = typeof __app_id !== 'undefined' ? __app_id : 'gsmpro-argentina-app';
+    let unsubCloudListeners = [];
+    const defaultAppId = typeof __app_id !== 'undefined' ? __app_id : 'gsmpro-argentina-app';
+    let workshopTenantId = memGet('gsmpro_tenant_id') || 'GSMPRO-ARGENTINA-TALLER';
 
     // Datos iniciales de demostración si no hay nube o está vacía
     function seedDemoDataIfEmpty() {
@@ -769,18 +816,56 @@
     function setCloudIndicator(mode, label) {
       const dot = document.getElementById('cloudDot');
       const text = document.getElementById('cloudText');
-      text.textContent = label;
-      dot.className = 'w-2 h-2 rounded-full ' + (
-        mode === 'live' ? 'bg-emerald-400' :
-        mode === 'local' ? 'bg-cyan-400' : 'bg-amber-400 animate-pulse'
-      );
+      const pill = document.getElementById('cloudDbStatusPill');
+      if (text) text.textContent = label;
+      if (dot) {
+        dot.className = 'w-2 h-2 rounded-full ' + (
+          mode === 'live' ? 'bg-emerald-400' :
+          mode === 'local' ? 'bg-cyan-400' : 'bg-amber-400 animate-pulse'
+        );
+      }
+      if (pill) {
+        pill.textContent = mode === 'live' ? `NUBE ACTIVA (${workshopTenantId})` : 'RESPALDO MEMORIA + NUBE';
+      }
+    }
+
+    function getResolvedFirebaseConfig() {
+      const savedCustom = memGet('gsmpro_custom_firebase_config');
+      if (savedCustom) {
+        try {
+          const parsed = JSON.parse(savedCustom);
+          if (parsed && parsed.apiKey && parsed.projectId) return parsed;
+        } catch (err) {
+          console.warn('Configuración Firebase personalizada inválida:', err);
+        }
+      }
+      if (typeof __firebase_config !== 'undefined' && __firebase_config) {
+        return JSON.parse(__firebase_config);
+      }
+      return null;
+    }
+
+    function clearCloudListeners() {
+      unsubCloudListeners.forEach(fn => {
+        try { if (typeof fn === 'function') fn(); } catch (_) {}
+      });
+      unsubCloudListeners = [];
+    }
+
+    function getWorkshopCollectionRef(colName) {
+      return collection(db, 'artifacts', defaultAppId, 'public', 'data', `${workshopTenantId}_${colName}`);
+    }
+
+    function getWorkshopDocRef(colName, docId) {
+      return doc(db, 'artifacts', defaultAppId, 'public', 'data', `${workshopTenantId}_${colName}`, docId);
     }
 
     async function initCloud() {
+      clearCloudListeners();
       try {
-        if (typeof __firebase_config !== 'undefined' && __firebase_config) {
-          const firebaseConfig = JSON.parse(__firebase_config);
-          const app = initializeApp(firebaseConfig);
+        const firebaseConfig = getResolvedFirebaseConfig();
+        if (firebaseConfig) {
+          const app = initializeApp(firebaseConfig, `gsmpro-${Date.now()}`);
           const auth = getAuth(app);
           db = getFirestore(app);
 
@@ -790,64 +875,147 @@
             await signInAnonymously(auth);
           }
           currentUser = auth.currentUser;
-          if (!currentUser) throw new Error('Sin usuario autenticado');
+          if (!currentUser) throw new Error('Sin usuario autenticado en la nube');
 
           cloudEnabled = true;
-          setCloudIndicator('live', 'Nube Activa');
+          setCloudIndicator('live', 'Nube Taller Activa');
 
-          const cliRef = collection(db, 'artifacts', appId, 'users', currentUser.uid, 'clientes');
-          const ordRef = collection(db, 'artifacts', appId, 'users', currentUser.uid, 'ordenes');
-          const usrRef = collection(db, 'artifacts', appId, 'users', currentUser.uid, 'system_users');
-          const cfgRef = collection(db, 'artifacts', appId, 'users', currentUser.uid, 'workshop_config');
+          const cliRef = getWorkshopCollectionRef('clientes');
+          const ordRef = getWorkshopCollectionRef('ordenes');
+          const usrRef = getWorkshopCollectionRef('system_users');
+          const cfgRef = getWorkshopCollectionRef('workshop_config');
 
-          onSnapshot(cliRef, (snap) => {
+          const defaultAdmin = {
+            id: 'usr-admin-root',
+            username: 'ADMIN',
+            password: 'ROOT',
+            role: 'ADMIN',
+            active: true
+          };
+
+          unsubCloudListeners.push(onSnapshot(cliRef, (snap) => {
             clientesList = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+            persistLocalMirror();
             renderAll();
           }, (err) => {
             console.error('Error listeners clientes:', err);
-          });
+          }));
 
-          onSnapshot(ordRef, (snap) => {
+          unsubCloudListeners.push(onSnapshot(ordRef, (snap) => {
             ordenesList = snap.docs.map(d => ({ id: d.id, ...d.data() }))
               .sort((a, b) => (b.fechaIngreso || 0) - (a.fechaIngreso || 0));
+            persistLocalMirror();
             renderAll();
           }, (err) => {
             console.error('Error listeners ordenes:', err);
-          });
+          }));
 
-          onSnapshot(usrRef, (snap) => {
+          unsubCloudListeners.push(onSnapshot(usrRef, async (snap) => {
             const fetchedUsers = snap.docs.map(d => ({ id: d.id, ...d.data() }));
             const existingAdmin = fetchedUsers.find(u => String(u.username || '').toUpperCase() === 'ADMIN');
-            const defaultAdmin = { id: 'usr-admin-root', username: 'ADMIN', password: 'ROOT', role: 'ADMIN', active: true };
-            systemUsersList = existingAdmin
-              ? fetchedUsers
-              : [defaultAdmin, ...fetchedUsers];
+            if (!existingAdmin) {
+              await setDoc(getWorkshopDocRef('system_users', defaultAdmin.id), defaultAdmin, { merge: true });
+              systemUsersList = [defaultAdmin, ...fetchedUsers];
+            } else {
+              systemUsersList = fetchedUsers;
+            }
+            persistLocalMirror();
             renderUsersManagement();
           }, (err) => {
             console.error('Error listeners usuarios:', err);
-          });
+          }));
 
-          onSnapshot(cfgRef, (snap) => {
+          unsubCloudListeners.push(onSnapshot(cfgRef, (snap) => {
             const mainCfg = snap.docs.find(d => d.id === 'main');
             if (mainCfg && mainCfg.exists()) {
               workshopSettings = { ...workshopSettings, ...mainCfg.data() };
+              persistLocalMirror();
               syncWorkshopInputs();
               restoreSavedSessionIfAllowed();
             }
           }, (err) => {
             console.error('Error listeners configuracion:', err);
-          });
+          }));
           return;
         }
       } catch (e) {
-        console.warn('Iniciando en modo sesión en memoria:', e.message);
+        console.warn('Usando respaldo en memoria con sincronización nube:', e.message);
       }
 
       cloudEnabled = false;
-      setCloudIndicator('local', 'Sesión Lista');
+      setCloudIndicator('local', 'Base Memoria + Nube');
+      loadLocalMirror();
       seedDemoDataIfEmpty();
+      persistLocalMirror();
       renderAll();
     }
+
+    function persistLocalMirror() {
+      memSet(`gsmpro_mirror_${workshopTenantId}`, JSON.stringify({
+        clientesList,
+        ordenesList,
+        systemUsersList,
+        workshopSettings
+      }));
+    }
+
+    function loadLocalMirror() {
+      try {
+        const raw = memGet(`gsmpro_mirror_${workshopTenantId}`);
+        if (!raw) return;
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed.clientesList)) clientesList = parsed.clientesList;
+        if (Array.isArray(parsed.ordenesList)) ordenesList = parsed.ordenesList;
+        if (Array.isArray(parsed.systemUsersList)) systemUsersList = parsed.systemUsersList;
+        if (parsed.workshopSettings) workshopSettings = { ...workshopSettings, ...parsed.workshopSettings };
+      } catch (_) {}
+    }
+
+    window.saveCloudDatabaseSettings = async function() {
+      const tenantVal = String(document.getElementById('workshopCloudTenantInput')?.value || '').trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '');
+      const jsonVal = String(document.getElementById('customFirebaseJsonInput')?.value || '').trim();
+
+      if (tenantVal) {
+        workshopTenantId = tenantVal;
+        memSet('gsmpro_tenant_id', workshopTenantId);
+      }
+      if (jsonVal) {
+        try {
+          JSON.parse(jsonVal);
+          memSet('gsmpro_custom_firebase_config', jsonVal);
+        } catch (err) {
+          showToast('El JSON de Firebase no tiene un formato válido');
+          return;
+        }
+      }
+      await initCloud();
+      await window.syncAllToCloudNow();
+      showToast(`Base de datos en la nube configurada (${workshopTenantId})`);
+    };
+
+    window.syncAllToCloudNow = async function() {
+      persistLocalMirror();
+      if (!cloudEnabled || !db || !currentUser) {
+        showToast('Datos guardados en sesión; conectá Firebase para subir a la nube');
+        return;
+      }
+      try {
+        for (const u of systemUsersList) {
+          await setDoc(getWorkshopDocRef('system_users', u.id), u, { merge: true });
+        }
+        for (const c of clientesList) {
+          await setDoc(getWorkshopDocRef('clientes', c.id), c, { merge: true });
+        }
+        for (const o of ordenesList) {
+          await setDoc(getWorkshopDocRef('ordenes', o.id), o, { merge: true });
+        }
+        await setDoc(getWorkshopDocRef('workshop_config', 'main'), workshopSettings, { merge: true });
+        showToast('Todos los usuarios, clientes y órdenes se subieron a la nube');
+      } catch (err) {
+        console.error('Error sincronizando hacia la nube:', err);
+        showToast('Error al subir datos a la nube');
+      }
+    };
 
     function restoreSavedSessionIfAllowed() {
       if (activeSessionUser) return;
@@ -861,22 +1029,24 @@
     }
 
     async function saveSystemUserRecord(userObj) {
+      const idx = systemUsersList.findIndex(u => u.id === userObj.id);
+      if (idx >= 0) systemUsersList[idx] = userObj;
+      else systemUsersList.push(userObj);
+      persistLocalMirror();
+
       if (cloudEnabled && db && currentUser) {
-        const ref = doc(db, 'artifacts', appId, 'users', currentUser.uid, 'system_users', userObj.id);
-        await setDoc(ref, userObj, { merge: true });
+        await setDoc(getWorkshopDocRef('system_users', userObj.id), userObj, { merge: true });
       } else {
-        const idx = systemUsersList.findIndex(u => u.id === userObj.id);
-        if (idx >= 0) systemUsersList[idx] = userObj;
-        else systemUsersList.push(userObj);
         renderUsersManagement();
       }
     }
 
     async function saveWorkshopConfig(cfgObj) {
       workshopSettings = { ...workshopSettings, ...cfgObj };
+      persistLocalMirror();
+
       if (cloudEnabled && db && currentUser) {
-        const ref = doc(db, 'artifacts', appId, 'users', currentUser.uid, 'workshop_config', 'main');
-        await setDoc(ref, workshopSettings, { merge: true });
+        await setDoc(getWorkshopDocRef('workshop_config', 'main'), workshopSettings, { merge: true });
       } else {
         syncWorkshopInputs();
       }
@@ -885,6 +1055,10 @@
     function syncWorkshopInputs() {
       const inp = document.getElementById('workshopWaInput');
       if (inp) inp.value = workshopSettings.whatsappNumber || '';
+      const tenantInp = document.getElementById('workshopCloudTenantInput');
+      if (tenantInp) tenantInp.value = workshopTenantId;
+      const fbInp = document.getElementById('customFirebaseJsonInput');
+      if (fbInp) fbInp.value = memGet('gsmpro_custom_firebase_config') || '';
       const sub = document.getElementById('headerSubInfo');
       if (sub) {
         const who = activeSessionUser ? `${activeSessionUser.username} (${activeSessionUser.role})` : 'SERVICIO TÉCNICO';
@@ -1080,39 +1254,71 @@
     function attachPwaManifest() {
       const link = document.getElementById('pwaManifestLink');
       if (!link) return;
+      const iconSvg = encodeURIComponent(
+        `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#22d3ee"/><stop offset="100%" stop-color="#2563eb"/></linearGradient></defs><rect width="512" height="512" rx="110" fill="#090d16"/><rect x="40" y="40" width="432" height="432" rx="90" fill="url(#g)"/><text x="256" y="285" text-anchor="middle" font-family="Arial,sans-serif" font-weight="900" font-size="118" fill="#090d16">GSM</text><text x="256" y="370" text-anchor="middle" font-family="Arial,sans-serif" font-weight="800" font-size="52" fill="#090d16">PRO ARG</text></svg>`
+      );
       const manifestData = {
+        id: 'com.gsmproargentina.serviciotecnico',
         name: 'GSMPRO ARGENTINA SERVICIO TECNICO',
         short_name: 'GSMPRO ARG',
-        start_url: '.',
+        start_url: './index.html',
+        scope: './',
         display: 'standalone',
+        orientation: 'portrait-primary',
         background_color: '#090d16',
         theme_color: '#0f172a',
-        description: 'Gestión de servicio técnico, clientes gremio y final, patrones y WhatsApp.'
+        description: 'Gestión de servicio técnico, clientes gremio y final, patrones y WhatsApp.',
+        icons: [
+          {
+            src: `data:image/svg+xml,${iconSvg}`,
+            sizes: '192x192',
+            type: 'image/svg+xml',
+            purpose: 'any maskable'
+          },
+          {
+            src: `data:image/svg+xml,${iconSvg}`,
+            sizes: '512x512',
+            type: 'image/svg+xml',
+            purpose: 'any maskable'
+          }
+        ]
       };
       const blob = new Blob([JSON.stringify(manifestData)], { type: 'application/manifest+json' });
       link.href = URL.createObjectURL(blob);
     }
 
+    function openExternalWhatsAppUrl(url) {
+      const a = document.createElement('a');
+      a.href = url;
+      a.target = '_blank';
+      a.rel = 'noopener noreferrer';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+    }
+
     async function saveClientRecord(clientObj) {
+      const idx = clientesList.findIndex(c => c.id === clientObj.id);
+      if (idx >= 0) clientesList[idx] = clientObj;
+      else clientesList.unshift(clientObj);
+      persistLocalMirror();
+
       if (cloudEnabled && db && currentUser) {
-        const ref = doc(db, 'artifacts', appId, 'users', currentUser.uid, 'clientes', clientObj.id);
-        await setDoc(ref, clientObj, { merge: true });
+        await setDoc(getWorkshopDocRef('clientes', clientObj.id), clientObj, { merge: true });
       } else {
-        const idx = clientesList.findIndex(c => c.id === clientObj.id);
-        if (idx >= 0) clientesList[idx] = clientObj;
-        else clientesList.unshift(clientObj);
         renderAll();
       }
     }
 
     async function saveOrderRecord(orderObj) {
+      const idx = ordenesList.findIndex(o => o.id === orderObj.id);
+      if (idx >= 0) ordenesList[idx] = orderObj;
+      else ordenesList.unshift(orderObj);
+      persistLocalMirror();
+
       if (cloudEnabled && db && currentUser) {
-        const ref = doc(db, 'artifacts', appId, 'users', currentUser.uid, 'ordenes', orderObj.id);
-        await setDoc(ref, orderObj, { merge: true });
+        await setDoc(getWorkshopDocRef('ordenes', orderObj.id), orderObj, { merge: true });
       } else {
-        const idx = ordenesList.findIndex(o => o.id === orderObj.id);
-        if (idx >= 0) ordenesList[idx] = orderObj;
-        else ordenesList.unshift(orderObj);
         renderAll();
       }
     }
@@ -1567,7 +1773,6 @@
       }
 
       const esGremio = client.tipo === 'GREMIO';
-      const dias = getRetiroPolicyDays(client.tipo);
 
       badge.classList.remove('hidden');
       badge.innerHTML = `
@@ -2154,7 +2359,7 @@ ${mensajeExtra}
 _Conformidad registrada al ingreso. Muchas gracias por confiar en GSMPRO ARGENTINA SERVICIO TÉCNICO._`;
 
       const url = `https://wa.me/${phone}?text=${encodeURIComponent(text)}`;
-      window.open(url, '_blank', 'noopener,noreferrer');
+      openExternalWhatsAppUrl(url);
     };
 
     // Inicialización al cargar
@@ -2165,6 +2370,10 @@ _Conformidad registrada al ingreso. Muchas gracias por confiar en GSMPRO ARGENTI
       drawInteractivePattern();
       applySessionVisibility();
       initCloud();
+      const params = new URLSearchParams(window.location.search);
+      const quickAction = params.get('action');
+      if (quickAction === 'new_order' && activeSessionUser) openOrderModal();
+      if (quickAction === 'new_client' && activeSessionUser) openClientModal();
     });
   </script>
 </body>
